@@ -1,14 +1,29 @@
 import SwiftUI
 
-struct ClipCardView: View {
-    @EnvironmentObject var model: AppModel
+/// One clip card. Deliberately does NOT observe AppModel: everything it shows
+/// arrives as plain values, and it is Equatable, so SwiftUI skips its body
+/// entirely unless something this specific card displays has changed.
+struct ClipCardView: View, Equatable {
+    let model: AppModel          // actions only — never read for rendering
     let clip: Clip
     let isSelected: Bool
+    let multiSelectionOrder: Int?
+    let showCopied: Bool
+    let tags: [ClipTag]
+    let isDark: Bool
+    /// Changes each time the bar opens, refreshing the relative timestamps.
+    let openTick: Int
 
     @State private var hovering = false
 
-    private var multiSelectionOrder: Int? {
-        model.multiSelection.firstIndex(of: clip.id).map { $0 + 1 }
+    nonisolated static func == (lhs: ClipCardView, rhs: ClipCardView) -> Bool {
+        lhs.clip == rhs.clip
+            && lhs.isSelected == rhs.isSelected
+            && lhs.multiSelectionOrder == rhs.multiSelectionOrder
+            && lhs.showCopied == rhs.showCopied
+            && lhs.tags == rhs.tags
+            && lhs.isDark == rhs.isDark
+            && lhs.openTick == rhs.openTick
     }
 
     var body: some View {
@@ -95,7 +110,7 @@ struct ClipCardView: View {
     }
 
     private var taggedColors: [String] {
-        clip.tagIDs.compactMap { id in model.store.tags.first(where: { $0.id == id })?.colorHex }
+        clip.tagIDs.compactMap { id in tags.first(where: { $0.id == id })?.colorHex }
     }
 
     // MARK: - Content
@@ -129,15 +144,17 @@ struct ClipCardView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(10)
         case .image:
-            ThumbView(clip: clip)
+            ThumbView(clip: clip,
+                      url: (clip.thumbFile != nil ? model.store.thumbsURL : model.store.imagesURL)
+                          .appendingPathComponent(clip.thumbFile ?? clip.imageFile ?? ""))
         case .file:
             FileContentView(clip: clip)
         }
     }
 
     private var textPreview: String {
-        let text = clip.text ?? ""
-        return text.count > 600 ? String(text.prefix(600)) : text
+        // prefix() is O(preview), never O(text) — safe for megabyte clips.
+        String((clip.text ?? "").prefix(600))
     }
 
     // MARK: - Footer
@@ -173,7 +190,7 @@ struct ClipCardView: View {
 
     @ViewBuilder
     private var copiedOverlay: some View {
-        if model.copiedClipID == clip.id || (model.multiFlash && multiSelectionOrder != nil) {
+        if showCopied {
             ZStack {
                 RoundedRectangle(cornerRadius: Theme.cardCorner, style: .continuous)
                     .fill(Color.black.opacity(0.55))
@@ -197,15 +214,26 @@ struct ClipCardView: View {
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
+        switch clip.kind {
+        case .link:
+            Button { model.openLink(clip) } label: { Label("Open Link", systemImage: "safari") }
+        case .file:
+            Button { model.revealInFinder(clip) } label: { Label("Show in Finder", systemImage: "folder") }
+        case .image:
+            Button { model.openImage(clip) } label: { Label("Open Image", systemImage: "photo") }
+            Button { model.revealInFinder(clip) } label: { Label("Show in Finder", systemImage: "folder") }
+        case .text:
+            EmptyView()
+        }
         Divider()
-        if model.store.tags.isEmpty {
+        if tags.isEmpty {
             Button {
                 model.showTagCreator = true
             } label: {
                 Label("New Tag…", systemImage: "plus")
             }
         } else {
-            ForEach(model.store.tags) { tag in
+            ForEach(tags) { tag in
                 Button {
                     model.store.toggleTag(tag, on: clip)
                 } label: {
@@ -224,7 +252,7 @@ struct ClipCardView: View {
         }
         Divider()
         Button(role: .destructive) {
-            model.store.delete(clip)
+            model.deleteClip(clip)
         } label: {
             Label("Delete", systemImage: "trash")
         }
@@ -234,25 +262,28 @@ struct ClipCardView: View {
 // MARK: - Image thumbnail
 
 /// Fixed-frame, aspect-fill thumbnail — odd aspect ratios never distort the card.
+/// Decodes off-main straight to display size; decoded pixels live in a
+/// byte-bounded cache that is emptied after the bar closes.
 private struct ThumbView: View {
-    @EnvironmentObject var model: AppModel
     let clip: Clip
-    @State private var image: NSImage?
+    let url: URL
+    @State private var image: CGImage?
 
-    private static let cache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 200   // bound thumbnail memory for huge histories
-        return cache
-    }()
+    init(clip: Clip, url: URL) {
+        self.clip = clip
+        self.url = url
+        // Cache hit → first frame already has the picture (no placeholder flash).
+        _image = State(initialValue: ThumbnailCache.image(for: clip.id))
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Theme.tone.opacity(0.12)
                 if let image {
-                    Image(nsImage: image)
+                    Image(decorative: image, scale: 2)
                         .resizable()
-                        .interpolation(.high)
+                        .interpolation(.medium)
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
@@ -266,20 +297,34 @@ private struct ThumbView: View {
         .task(id: clip.id) { await load() }
     }
 
+    /// Smallest decode that still fills the card's image area crisply on this
+    /// display — decoded pixels are the bar's biggest memory cost, so no card
+    /// ever holds more of them than it can show.
+    static func decodeSize(pixelWidth: Int?, pixelHeight: Int?) -> Int {
+        let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+        let areaW = Theme.cardWidth * scale
+        let areaH = (Theme.cardHeight - 70) * scale   // card minus header and footer
+        guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else {
+            return ImagePipeline.thumbMaxPixels
+        }
+        let cover = max(areaW / CGFloat(w), areaH / CGFloat(h))   // aspect-fill factor
+        let needed = Int((CGFloat(max(w, h)) * cover).rounded(.up))
+        return min(ImagePipeline.thumbMaxPixels, max(64, needed))
+    }
+
     private func load() async {
-        let key = clip.id.uuidString as NSString
-        if let hit = Self.cache.object(forKey: key) {
+        if let hit = ThumbnailCache.image(for: clip.id) {
             image = hit
             return
         }
-        guard let file = clip.thumbFile ?? clip.imageFile else { return }
-        let url = (clip.thumbFile != nil ? model.store.thumbsURL : model.store.imagesURL)
-            .appendingPathComponent(file)
-        let loaded = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
-        if let loaded {
-            Self.cache.setObject(loaded, forKey: key)
-            image = loaded
-        }
+        let url = url
+        let maxPixels = Self.decodeSize(pixelWidth: clip.pixelWidth, pixelHeight: clip.pixelHeight)
+        let loaded = await Task.detached(priority: .userInitiated) {
+            ImagePipeline.loadThumbnail(at: url, maxPixels: maxPixels)
+        }.value
+        guard let loaded, !Task.isCancelled else { return }
+        ThumbnailCache.insert(loaded, for: clip.id)
+        image = loaded
     }
 }
 
@@ -289,7 +334,11 @@ private struct FileContentView: View {
     let clip: Clip
 
     // NSWorkspace icon lookups hit the disk — cache per path.
-    private static let iconCache = NSCache<NSString, NSImage>()
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     private func icon(for path: String) -> NSImage {
         if let hit = Self.iconCache.object(forKey: path as NSString) { return hit }

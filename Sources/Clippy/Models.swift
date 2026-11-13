@@ -47,22 +47,39 @@ struct Clip: Codable, Identifiable, Equatable {
     var date: Date = Date()
     var tagIDs: [UUID] = []
     var contentHash: String
+    /// Character count of the full text, computed once at capture.
+    /// (`String.count` is O(n) — never recompute it per render.)
+    var textLength: Int?
+    /// Set when the text is too large to keep in memory: the full payload lives
+    /// in texts/ and `text` only holds a preview used for display and search.
+    var textFile: String?
 
-    var charCount: Int { text?.count ?? 0 }
+    var charCount: Int { textLength ?? text?.count ?? 0 }
 
     static func == (lhs: Clip, rhs: Clip) -> Bool { lhs.id == rhs.id && lhs.date == rhs.date && lhs.tagIDs == rhs.tagIDs }
 }
 
+private let hexDigits = Array("0123456789abcdef".utf8)
+
+private func hexString<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
+    var out = [UInt8]()
+    out.reserveCapacity(64)
+    for byte in digest {
+        out.append(hexDigits[Int(byte >> 4)])
+        out.append(hexDigits[Int(byte & 0x0F)])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
 extension String {
     var sha256Hash: String {
-        let digest = SHA256.hash(data: Data(utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var hasher = SHA256()
+        var copy = self
+        copy.withUTF8 { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        return hexString(hasher.finalize())
     }
 }
 
 extension Data {
-    var sha256Hash: String {
-        let digest = SHA256.hash(data: self)
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
+    var sha256Hash: String { hexString(SHA256.hash(data: self)) }
 }

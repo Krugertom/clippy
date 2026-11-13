@@ -48,21 +48,39 @@ final class ClippyPanel: NSPanel {
 
 @MainActor
 final class PanelController {
-    private let panel: ClippyPanel
+    /// The window, glass and SwiftUI tree are built on first use and torn down
+    /// again once the bar has sat closed for a while — a Clippy that is only
+    /// watching the clipboard owns no UI at all.
+    private var loadedPanel: ClippyPanel?
+    private var panel: ClippyPanel { loadedPanel ?? buildPanel() }
     private let model: AppModel
     private(set) var isVisible = false
     private var clickOutsideMonitor: Any?
     private var appearanceObservation: NSKeyValueObservation?
 
+    private static let idleUnloadDelay: TimeInterval = 90
     private static let barHeight: CGFloat = 300
     private static let margin: CGFloat = 10
 
     init(model: AppModel) {
         self.model = model
-        panel = ClippyPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered,
-                            defer: false)
+        model.isDarkMode = NSApp.effectiveAppearance.isDark
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak model] _, _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let dark = NSApp.effectiveAppearance.isDark
+                    if model?.isDarkMode != dark { model?.isDarkMode = dark }
+                }
+            }
+        }
+        model.panelController = self
+    }
+
+    private func buildPanel() -> ClippyPanel {
+        let panel = ClippyPanel(contentRect: .zero,
+                                styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered,
+                                defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // No window shadow: it traces the square window frame and shows up as a
@@ -88,13 +106,9 @@ final class PanelController {
         hosting.layer?.masksToBounds = true
         glass.contentView = hosting
         panel.contentView = glass
-        self.hostingView = hosting
+        hostingView = hosting
 
-        model.isDarkMode = NSApp.effectiveAppearance.isDark
-        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak model] app, _ in
-            Task { @MainActor in model?.isDarkMode = app.effectiveAppearance.isDark }
-        }
-
+        let model = self.model
         panel.onEscape = { [weak model] in model?.handleEscape() }
         panel.onArrow = { [weak model] delta in model?.moveSelection(by: delta) }
         panel.onReturn = { [weak model] in model?.copySelected() }
@@ -107,11 +121,40 @@ final class PanelController {
         panel.onDelete = { [weak model] in model?.deleteSelected() }
         panel.onCopyKey = { [weak model] in model?.copySelected() }
         panel.onCutKey = { [weak model] in model?.cutSelected() }
-        model.panelController = self
+        loadedPanel = panel
+        return panel
     }
 
     private(set) var hostingView: NSView?
+
+    /// Releases the window, the glass and the whole SwiftUI tree. Only ever
+    /// called while the bar is hidden; the next show() rebuilds it.
+    func unloadContent() {
+        guard !isVisible, let panel = loadedPanel else { return }
+        loadedPanel = nil
+        hostingView = nil
+        pendingHideCompletions = []
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+    }
+
+    var isContentLoaded: Bool { loadedPanel != nil }
+
+    func flushDisplay() {
+        panel.displayIfNeeded()
+        CATransaction.flush()
+    }
+
     var snapshotView: NSView? { hostingView }
+    /// True while the window is actually ordered in (used by self-tests).
+    var windowIsOnScreen: Bool { loadedPanel?.isVisible ?? false }
+
+    /// Incremented on every show/hide so a stale animation completion can
+    /// never order out a panel that has since been re-opened.
+    private var transition = 0
+    private var cacheTrim: DispatchWorkItem?
+    private var pendingHideCompletions: [() -> Void] = []
 
     func toggle() {
         isVisible ? hide() : show()
@@ -127,41 +170,78 @@ final class PanelController {
                            y: vf.minY + Self.margin,
                            width: width,
                            height: Self.barHeight)
+        transition += 1
+        cacheTrim?.cancel()
+        pendingHideCompletions = []
+        isVisible = true
+        let panel = self.panel   // builds the UI on first use / after an idle unload
         model.panelWillShow()
         installClickOutsideMonitor()
-        panel.setFrame(frame, display: true)
-        panel.alphaValue = 0
         var slide = frame
-        slide.origin.y -= 24
-        panel.setFrame(slide, display: false)
-        if CommandLine.arguments.contains("--snapshot") {
+        slide.origin.y -= 18
+        panel.alphaValue = 0
+        panel.setFrame(slide, display: true)
+        if CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--selftest") {
             panel.orderFrontRegardless()   // don't steal keystrokes during dev captures
         } else {
             panel.makeKeyAndOrderFront(nil)
         }
-        isVisible = true
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
+            ctx.duration = 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
             panel.animator().setFrame(frame, display: true)
         }
     }
 
-    func hide() {
-        guard isVisible else { return }
+    /// Hides the bar. `completion` runs once the panel is off screen and the
+    /// previously focused app owns the keyboard again.
+    func hide(completion: (() -> Void)? = nil) {
+        guard isVisible else {
+            // Already dismissed (e.g. Esc during the "Copied" flash). If that
+            // fade is still running the panel is still key — wait for it.
+            if let completion {
+                if loadedPanel?.isVisible == true { pendingHideCompletions.append(completion) } else { completion() }
+            }
+            return
+        }
         isVisible = false
+        transition += 1
+        let token = transition
         removeClickOutsideMonitor()
+        model.panelDidHide()
+        let panel = self.panel
         var slide = panel.frame
-        slide.origin.y -= 20
+        slide.origin.y -= 14
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.16
+            ctx.duration = 0.11
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
             panel.animator().setFrame(slide, display: true)
-        }, completionHandler: { [weak panel] in
-            panel?.orderOut(nil)
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Re-opened mid-fade? Then this hide never finished: leave the
+                // panel alone and skip the follow-up (it would paste into Clippy).
+                guard self.transition == token else { return }
+                self.loadedPanel?.orderOut(nil)
+                completion?()
+                let pending = self.pendingHideCompletions
+                self.pendingHideCompletions = []
+                pending.forEach { $0() }
+            }
         })
+        // UI memory is only useful while the bar is in use; once it has clearly
+        // been put away, release decoded thumbnails and the view tree.
+        let trim = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isVisible else { return }
+                ThumbnailCache.removeAll()
+                self.unloadContent()
+            }
+        }
+        cacheTrim = trim
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleUnloadDelay, execute: trim)
     }
 
     /// Dismiss when the user clicks anywhere outside the bar (other apps, desktop, menu bar).
@@ -170,10 +250,12 @@ final class PanelController {
         clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isVisible else { return }
-                if !self.panel.frame.contains(NSEvent.mouseLocation) {
-                    self.hide()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isVisible else { return }
+                    if let frame = self.loadedPanel?.frame, !frame.contains(NSEvent.mouseLocation) {
+                        self.hide()
+                    }
                 }
             }
         }

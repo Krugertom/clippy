@@ -29,6 +29,7 @@ struct SettingsCard: View {
     @State private var startAtLogin = false
     @State private var appearanceMode = AppModel.AppearanceMode.system
     @State private var confirmingClear = false
+    @State private var hotKeyID = HotKeyPreset.saved.id
 
     private static let retentionOptions: [(String, TimeInterval)] = [
         ("1 Hour", 3600),
@@ -126,8 +127,7 @@ struct SettingsCard: View {
                             .toggleStyle(.switch)
                             .controlSize(.mini)
                             .onChange(of: pasteOnClick) { _, newValue in
-                                model.pasteOnClick = newValue
-                                if newValue { _ = Paster.isTrusted }
+                                if newValue != model.pasteOnClick { model.pasteOnClick = newValue }
                             }
                     }
                     HStack {
@@ -138,6 +138,7 @@ struct SettingsCard: View {
                             .toggleStyle(.switch)
                             .controlSize(.mini)
                             .onChange(of: startAtLogin) { _, newValue in
+                                guard newValue != (SMAppService.mainApp.status == .enabled) else { return }
                                 if newValue {
                                     try? SMAppService.mainApp.register()
                                 } else {
@@ -145,14 +146,36 @@ struct SettingsCard: View {
                                 }
                             }
                     }
+                    HStack {
+                        rowLabel("Shortcut", "keyboard")
+                        Spacer()
+                        Picker("", selection: $hotKeyID) {
+                            ForEach(HotKeyPreset.all) { preset in
+                                Text(preset.title).tag(preset.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .onChange(of: hotKeyID) { _, newValue in
+                            guard newValue != model.hotKeyPreset.id,
+                                  let preset = HotKeyPreset.all.first(where: { $0.id == newValue }) else { return }
+                            model.hotKeyPreset = preset
+                        }
+                    }
                 }
                 .frame(width: 190)
             }
 
-            if pasteOnClick && !Paster.isTrusted {
-                Text("Paste needs Accessibility permission — System Settings → Privacy & Security.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.orange.opacity(0.9))
+            if model.pasteNeedsPermission {
+                Button {
+                    model.requestPastePermission()
+                } label: {
+                    Text("Paste needs Accessibility permission — click to grant it (one time).")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange.opacity(0.95))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             Divider().overlay(Theme.tone.opacity(0.15))
@@ -186,13 +209,16 @@ struct SettingsCard: View {
                     .hoverHighlight(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 Spacer()
-                Text("⌘1 to toggle · tagged clips are never deleted")
+                Text("\(model.hotKeyPreset.title) to toggle · tagged clips are never deleted")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textSecondary)
             }
         }
         .frame(width: 480)
         .modifier(OverlayCard())
+        .onChange(of: model.hotKeyPreset.id) { _, newValue in
+            if hotKeyID != newValue { hotKeyID = newValue }   // shortcut was refused → show the fallback
+        }
         .onAppear {
             retention = model.store.retention
             maxItems = model.store.maxItems

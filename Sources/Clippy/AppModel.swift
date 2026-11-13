@@ -18,15 +18,26 @@ final class AppModel: ObservableObject {
     @Published var copiedClipID: UUID?
     @Published var multiSelection: [UUID] = []   // ordered by selection
     @Published var multiFlash = false
+    /// True when paste-on-click is on but macOS hasn't granted Accessibility.
+    @Published var pasteNeedsPermission = false
+    @Published var capturePaused = false {
+        didSet { monitor.isPaused = capturePaused }
+    }
     /// Mirrors the system appearance. Injected into SwiftUI explicitly because
     /// NSGlassEffectView's content view doesn't propagate colorScheme reliably.
     @Published var isDarkMode = true
+    /// Incremented on every open; cards use it to refresh relative timestamps.
+    @Published private(set) var openTick = 0
 
     private var cancellables: Set<AnyCancellable> = []
+    private var trustTimer: Timer?
 
-    init() {
+    /// How long the "Copied" confirmation shows before the bar gets out of the way.
+    private static let copyFlash: TimeInterval = 0.16
+
+    init(pasteboard: NSPasteboard = .general) {
         store = ClipStore()
-        monitor = ClipboardMonitor(store: store)
+        monitor = ClipboardMonitor(store: store, pasteboard: pasteboard)
         // Only re-render while the bar is visible; background captures shouldn't
         // cost any UI work. panelWillShow() publishes on open, so the view
         // catches up with everything captured while hidden.
@@ -36,48 +47,106 @@ final class AppModel: ObservableObject {
         }.store(in: &cancellables)
     }
 
+    // MARK: - Filtering
+
+    private struct FilterKey: Equatable {
+        var revision: Int
+        var query: String
+        var tagID: UUID?
+    }
+    private var filterKey: FilterKey?
+    private var filterResult: [Clip] = []
+
+    /// Clips matching the current tag + search. Memoized: many callers ask for
+    /// this per render/keypress, the filter itself runs once per actual change.
     var filteredClips: [Clip] {
+        let key = FilterKey(revision: store.revision,
+                            query: searchText.trimmingCharacters(in: .whitespaces),
+                            tagID: selectedTagID)
+        if key == filterKey { return filterResult }
         var result = store.clips
-        if let tagID = selectedTagID {
+        if let tagID = key.tagID {
             result = result.filter { $0.tagIDs.contains(tagID) }
         }
-        let query = searchText.trimmingCharacters(in: .whitespaces)
-        if !query.isEmpty {
+        if !key.query.isEmpty {
+            // Every word must match somewhere in the clip.
+            let terms = key.query.split(separator: " ").map { SearchTerm(String($0)) }
             result = result.filter { clip in
-                if let text = clip.text, text.localizedCaseInsensitiveContains(query) { return true }
-                if let app = clip.appName, app.localizedCaseInsensitiveContains(query) { return true }
-                if clip.kind.title.localizedCaseInsensitiveContains(query) { return true }
-                if let paths = clip.filePaths, paths.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
-                return false
+                terms.allSatisfy { term in
+                    (clip.text.map(term.matches) ?? false)
+                        || (clip.appName.map(term.matches) ?? false)
+                        || term.matches(clip.kind.title)
+                }
             }
         }
+        filterKey = key
+        filterResult = result
         return result
     }
 
     // MARK: - Actions
 
-    func copyToPasteboard(_ clip: Clip) {
-        // A copy→hide→paste cycle is already in flight (e.g. double-click) — don't start a second.
-        guard copiedClipID == nil, !multiFlash else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
+    /// Puts a clip's payload on the pasteboard. The payload is resolved *before*
+    /// the pasteboard is cleared, so a clip whose file has gone missing can
+    /// never wipe what the user currently has copied. Returns false if nothing
+    /// was written.
+    private func write(_ clip: Clip, to pb: NSPasteboard) -> Bool {
         switch clip.kind {
         case .text, .link:
-            pb.setString(clip.text ?? "", forType: .string)
+            let text = store.fullText(of: clip)
+            guard !text.isEmpty else { return false }
+            pb.clearContents()
+            return pb.setString(text, forType: .string)
         case .image:
-            if let file = clip.imageFile,
-               let data = try? Data(contentsOf: store.imagesURL.appendingPathComponent(file)) {
-                pb.setData(data, forType: .png)
-            }
+            guard let file = clip.imageFile,
+                  let data = try? Data(contentsOf: store.imagesURL.appendingPathComponent(file),
+                                       options: .mappedIfSafe), !data.isEmpty else { return false }
+            pb.clearContents()
+            return pb.setData(data, forType: .png)
         case .file:
             let urls = (clip.filePaths ?? []).map { URL(fileURLWithPath: $0) as NSURL }
-            pb.writeObjects(urls)
+            guard !urls.isEmpty else { return false }
+            pb.clearContents()
+            return pb.writeObjects(urls)
         }
+    }
+
+    /// Copy → brief confirmation → hide → paste into the app the user was in.
+    /// `keepInHistory: false` is used by cut, so the clip doesn't bump back in.
+    /// Returns false (and does nothing else) if the clip could not be copied.
+    @discardableResult
+    func copyToPasteboard(_ clip: Clip, keepInHistory: Bool = true) -> Bool {
+        // A copy→hide→paste cycle is already in flight (e.g. double-click) — don't start a second.
+        guard copiedClipID == nil, !multiFlash else { return false }
+        guard write(clip, to: monitor.pasteboard) else {
+            NSSound.beep()   // payload is gone; the clipboard is left untouched
+            return false
+        }
+        monitor.noteOwnWrite(clipID: keepInHistory ? clip.id : nil)
         copiedClipID = clip.id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.copyFlash) { [weak self] in
             self?.copiedClipID = nil
-            self?.panelController?.hide()
-            self?.pasteAfterHide()
+            self?.hideThenPaste()
+        }
+        return true
+    }
+
+    /// Removes a clip everywhere, including from a pending multi-selection.
+    func deleteClip(_ clip: Clip) {
+        store.delete(clip)
+        multiSelection.removeAll { $0 == clip.id }
+    }
+
+    private func hideThenPaste() {
+        guard let panelController else { return }
+        let shouldPaste = pasteOnClick
+        panelController.hide {
+            guard shouldPaste else { return }
+            // The panel never activated Clippy, so the user's app still has
+            // focus; one runloop beat lets its window become key again.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                Paster.pasteToFrontmostApp()
+            }
         }
     }
 
@@ -113,19 +182,58 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Paste into whichever app has focus. The panel is non-activating, so the
-    /// user's app never lost focus — a short delay lets the panel finish closing.
+    /// Paste into whichever app has focus after copying a clip.
     var pasteOnClick: Bool {
         get { UserDefaults.standard.object(forKey: "pasteOnClick") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "pasteOnClick") }
-    }
-
-    private func pasteAfterHide() {
-        guard pasteOnClick else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            Paster.pasteToFrontmostApp()
+        set {
+            UserDefaults.standard.set(newValue, forKey: "pasteOnClick")
+            refreshPastePermission()
         }
     }
+
+    // MARK: - Accessibility permission
+
+    /// Re-reads the Accessibility grant. While it is missing and the bar is
+    /// open, keeps checking once a second so the pill disappears the moment the
+    /// user flips the switch in System Settings. No polling otherwise.
+    func refreshPastePermission() {
+        let trusted = Paster.isTrusted
+        // Recorded so `defaults read com.tomkruger.clippy accessibilityGranted`
+        // can confirm from outside that a rebuild kept the permission.
+        if UserDefaults.standard.object(forKey: "accessibilityGranted") as? Bool != trusted {
+            UserDefaults.standard.set(trusted, forKey: "accessibilityGranted")
+        }
+        let needs = pasteOnClick && !trusted
+        if needs != pasteNeedsPermission { pasteNeedsPermission = needs }
+        let shouldPoll = needs && (panelController?.isVisible ?? false)
+        if shouldPoll, trustTimer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshPastePermission() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            trustTimer = timer
+        } else if !shouldPoll, let timer = trustTimer {
+            timer.invalidate()
+            trustTimer = nil
+        }
+    }
+
+    func requestPastePermission() {
+        Paster.requestAccess()
+        panelController?.hide()
+    }
+
+    // MARK: - Global shortcut
+
+    var hotKeyPreset: HotKeyPreset {
+        get { HotKeyPreset.saved }
+        set {
+            objectWillChange.send()
+            UserDefaults.standard.set(newValue.id, forKey: "hotKeyPreset")
+            onHotKeyChange?(newValue)
+        }
+    }
+    var onHotKeyChange: ((HotKeyPreset) -> Void)?
 
     func toggleMultiSelect(_ clip: Clip) {
         if let idx = multiSelection.firstIndex(of: clip.id) {
@@ -138,22 +246,32 @@ final class AppModel: ObservableObject {
     /// Combines every multi-selected clip into a single pasteboard write.
     /// Memory-safe: image payloads are size-checked before loading, read one at a
     /// time inside autoreleasepool, memory-mapped, and capped at 150 MB total.
-    func copyMultiSelection() {
-        guard !multiFlash, copiedClipID == nil else { return }
-        let selected = multiSelection.compactMap { id in store.clips.first(where: { $0.id == id }) }
-        guard !selected.isEmpty else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
+    /// Returns the ids of the clips whose content actually made it onto the
+    /// pasteboard (a mixed selection carries text only, so its images do not).
+    @discardableResult
+    func copyMultiSelection(keepInHistory: Bool = true) -> Set<UUID> {
+        guard !multiFlash, copiedClipID == nil else { return [] }
+        let selected = multiSelection.compactMap { store.clip(withID: $0) }
+        guard !selected.isEmpty else {
+            multiSelection = []
+            return []
+        }
+        let pb = monitor.pasteboard
+        var written = Set<UUID>()
+        var isNewContent = selected.count > 1
 
         if selected.allSatisfy({ $0.kind == .file }) {
             // All files → one multi-file paste (Finder pastes them all at once).
             let urls = selected.flatMap { $0.filePaths ?? [] }.map { URL(fileURLWithPath: $0) as NSURL }
-            pb.writeObjects(urls)
+            guard !urls.isEmpty else { return [] }
+            pb.clearContents()
+            if pb.writeObjects(urls) { written = Set(selected.map(\.id)) }
         } else if selected.allSatisfy({ $0.kind == .image }) {
             // All images → one pasteboard item per image, within a hard byte budget.
             let maxTotalBytes = 150 * 1024 * 1024
             var budget = maxTotalBytes
             var items: [NSPasteboardItem] = []
+            var loaded: [UUID] = []
             for clip in selected {
                 autoreleasepool {
                     guard let file = clip.imageFile else { return }
@@ -164,29 +282,49 @@ final class AppModel: ObservableObject {
                     let item = NSPasteboardItem()
                     item.setData(data, forType: .png)
                     items.append(item)
+                    loaded.append(clip.id)
                     budget -= size
                 }
             }
-            pb.writeObjects(items)
+            guard !items.isEmpty else {
+                NSSound.beep()
+                return []
+            }
+            pb.clearContents()
+            if pb.writeObjects(items) { written = Set(loaded) }
+            // The monitor only reads the first image of a multi-item pasteboard
+            // and would re-file it as a "new" clip; these are all known already.
+            isNewContent = false
         } else {
             // Mixed / textual → join text, links and file paths in selection order.
-            let parts = selected.compactMap { clip -> String? in
+            var parts: [String] = []
+            var textual: [UUID] = []
+            for clip in selected {
                 switch clip.kind {
-                case .text, .link: return clip.text
-                case .file: return clip.filePaths?.joined(separator: "\n")
-                case .image: return nil
+                case .text, .link: parts.append(store.fullText(of: clip))
+                case .file: parts.append((clip.filePaths ?? []).joined(separator: "\n"))
+                case .image: continue
                 }
+                textual.append(clip.id)
             }
-            pb.setString(parts.joined(separator: "\n"), forType: .string)
+            guard !parts.isEmpty else { return [] }
+            pb.clearContents()
+            if pb.setString(parts.joined(separator: "\n"), forType: .string) { written = Set(textual) }
+        }
+        guard !written.isEmpty else { return [] }
+        // A single clip is just that clip again (bump it); a combination of
+        // texts/files is new content and is captured as its own history entry.
+        if !isNewContent || !keepInHistory {
+            monitor.noteOwnWrite(clipID: keepInHistory && selected.count == 1 ? selected[0].id : nil)
         }
 
         multiFlash = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.copyFlash) { [weak self] in
             self?.multiFlash = false
             self?.multiSelection = []
-            self?.panelController?.hide()
-            self?.pasteAfterHide()
+            self?.hideThenPaste()
         }
+        return written
     }
 
     // MARK: - Drag out
@@ -204,10 +342,10 @@ final class AppModel: ObservableObject {
     /// of a multi-selection, the drag carries the combined content.
     func dragProvider(for clip: Clip) -> NSItemProvider {
         if multiSelection.count > 1, multiSelection.contains(clip.id) {
-            let clips = multiSelection.compactMap { id in store.clips.first(where: { $0.id == id }) }
+            let clips = multiSelection.compactMap { store.clip(withID: $0) }
             let parts = clips.compactMap { c -> String? in
                 switch c.kind {
-                case .text, .link: return c.text
+                case .text, .link: return store.fullText(of: c)
                 case .file: return c.filePaths?.joined(separator: "\n")
                 case .image: return nil
                 }
@@ -219,7 +357,7 @@ final class AppModel: ObservableObject {
         }
         switch clip.kind {
         case .text:
-            return NSItemProvider(object: (clip.text ?? "") as NSString)
+            return NSItemProvider(object: store.fullText(of: clip) as NSString)
         case .link:
             if let url = URL(string: clip.text ?? "") {
                 let provider = NSItemProvider(object: url as NSURL)
@@ -281,7 +419,7 @@ final class AppModel: ObservableObject {
     func deleteSelected() {
         let clips = filteredClips
         guard clips.indices.contains(selectedIndex) else { return }
-        store.delete(clips[selectedIndex])
+        deleteClip(clips[selectedIndex])
         selectedIndex = min(selectedIndex, max(0, filteredClips.count - 1))
     }
 
@@ -297,27 +435,62 @@ final class AppModel: ObservableObject {
 
     /// ⌘X — copy to clipboard, then remove from history (tags and all).
     func cutSelected() {
+        guard copiedClipID == nil, !multiFlash else { return }
         if !multiSelection.isEmpty {
-            let selected = multiSelection.compactMap { id in store.clips.first(where: { $0.id == id }) }
-            monitor.suppressNextChange()
-            copyMultiSelection()
-            for clip in selected { store.delete(clip) }
+            // Only what actually reached the clipboard is removed from history.
+            store.delete(ids: copyMultiSelection(keepInHistory: false))
             return
         }
         let clips = filteredClips
         guard clips.indices.contains(selectedIndex) else { return }
         let clip = clips[selectedIndex]
-        monitor.suppressNextChange()
-        copyToPasteboard(clip)
+        guard copyToPasteboard(clip, keepInHistory: false) else { return }
         store.delete(clip)
         selectedIndex = min(selectedIndex, max(0, filteredClips.count - 1))
     }
 
+    // MARK: - Clip extras
+
+    func openLink(_ clip: Clip) {
+        guard let text = clip.text, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        panelController?.hide()
+        NSWorkspace.shared.open(url)
+    }
+
+    func revealInFinder(_ clip: Clip) {
+        let urls: [URL]
+        switch clip.kind {
+        case .file: urls = (clip.filePaths ?? []).map { URL(fileURLWithPath: $0) }
+        case .image: urls = clip.imageFile.map { [store.imagesURL.appendingPathComponent($0)] } ?? []
+        default: urls = []
+        }
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else { return }
+        panelController?.hide()
+        NSWorkspace.shared.activateFileViewerSelecting(existing)
+    }
+
+    func openImage(_ clip: Clip) {
+        guard let file = clip.imageFile else { return }
+        panelController?.hide()
+        NSWorkspace.shared.open(store.imagesURL.appendingPathComponent(file))
+    }
+
+    // MARK: - Panel lifecycle
+
     func panelWillShow() {
-        objectWillChange.send()   // pick up clips captured while hidden
+        // Every open starts from a clean slate: newest clips, nothing filtered.
+        if !searchText.isEmpty { searchText = "" }
+        searchActive = false
         selectedIndex = 0
         showSettings = false
         showTagCreator = false
         multiSelection = []
+        refreshPastePermission()
+        openTick &+= 1            // also publishes → picks up clips captured while hidden
+    }
+
+    func panelDidHide() {
+        refreshPastePermission()   // stops the permission poll
     }
 }

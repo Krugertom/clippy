@@ -69,11 +69,25 @@ private struct TopBar: View {
                 if !model.multiSelection.isEmpty {
                     MultiCopyPill()
                 }
+                if model.capturePaused {
+                    StatusPill(icon: "pause.fill", title: "Paused", tint: .orange,
+                               help: "Clippy isn't recording copies. Click to resume.") {
+                        model.capturePaused = false
+                    }
+                }
+                if model.pasteNeedsPermission {
+                    StatusPill(icon: "hand.raised.fill", title: "Enable Paste", tint: .orange,
+                               help: "Clips are copied, but pasting them for you needs Accessibility access. Click to grant it — one time.") {
+                        model.requestPastePermission()
+                    }
+                }
                 SettingsButton()
             }
         }
         .frame(height: 36)
         .animation(.spring(response: 0.28, dampingFraction: 0.8), value: model.multiSelection.isEmpty)
+        .animation(.easeOut(duration: 0.15), value: model.pasteNeedsPermission)
+        .animation(.easeOut(duration: 0.15), value: model.capturePaused)
     }
 }
 
@@ -94,6 +108,11 @@ private struct SearchControl: View {
                         .foregroundStyle(Theme.textPrimary)
                         .focused($focused)
                         .frame(width: 190)
+                        .onSubmit { model.copySelected() }          // ↩ pastes the top hit
+                        .onKeyPress(.downArrow) {                   // ↓ hands the arrows to the cards
+                            focused = false
+                            return .handled
+                        }
                     Button {
                         withAnimation(.easeOut(duration: 0.15)) {
                             model.searchText = ""
@@ -268,6 +287,34 @@ private struct MultiCopyPill: View {
     }
 }
 
+/// Small tinted capsule for states that need attention (paused, no paste permission).
+private struct StatusPill: View {
+    let icon: String
+    let title: String
+    let tint: Color
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(Capsule().fill(tint.opacity(0.9)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+    }
+}
+
 private struct SettingsButton: View {
     @EnvironmentObject var model: AppModel
 
@@ -294,6 +341,10 @@ private struct CardsRow: View {
 
     var body: some View {
         let clips = model.filteredClips
+        let tags = model.store.tags
+        let multi = model.multiSelection
+        let orders = multi.isEmpty ? [:] : Dictionary(
+            multi.enumerated().map { ($1, $0 + 1) }, uniquingKeysWith: { first, _ in first })
         Group {
             if clips.isEmpty {
                 EmptyStateView()
@@ -302,8 +353,17 @@ private struct CardsRow: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 12) {
                             ForEach(Array(clips.enumerated()), id: \.element.id) { index, clip in
-                                ClipCardView(clip: clip,
-                                             isSelected: index == model.selectedIndex)
+                                let order = orders[clip.id]
+                                ClipCardView(model: model,
+                                             clip: clip,
+                                             isSelected: index == model.selectedIndex,
+                                             multiSelectionOrder: order,
+                                             showCopied: model.copiedClipID == clip.id
+                                                 || (model.multiFlash && order != nil),
+                                             tags: tags,
+                                             isDark: model.isDarkMode,
+                                             openTick: model.openTick)
+                                    .equatable()
                                     .id(clip.id)
                                     .onDrag { model.dragProvider(for: clip) }
                                     .onTapGesture {
@@ -323,9 +383,13 @@ private struct CardsRow: View {
                     }
                     .onChange(of: model.selectedIndex) { _, newValue in
                         guard clips.indices.contains(newValue) else { return }
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(.easeOut(duration: 0.12)) {
                             proxy.scrollTo(clips[newValue].id, anchor: nil)
                         }
+                    }
+                    .onChange(of: model.openTick) { _, _ in
+                        // Every open starts at the newest clip.
+                        if let first = clips.first { proxy.scrollTo(first.id, anchor: .leading) }
                     }
                 }
             }
